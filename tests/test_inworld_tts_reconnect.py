@@ -37,6 +37,7 @@ class _FakeInworld:
     drop_after_turns: int | None = None
     # Delay every handshake after the first.
     handshake_delay: float = 0.0
+    drain_on: str | None = None
     handshakes: int = 0
     messages_per_connection: list[list[dict]] = field(default_factory=list)
 
@@ -61,7 +62,13 @@ class _FakeInworld:
             message = json.loads(raw)
             messages.append(message)
             context_id = message.get("contextId")
+            if index == 0 and self.drain_on and self.drain_on in message:
+                await self._send_drain(websocket)
             if "create" in message:
+                if index == 0 and self.drain_on == "create":
+                    await self._send_status(websocket, context_id, 3, "Invalid context")
+                    await asyncio.wait_for(websocket.wait_closed(), timeout=2)
+                    return
                 contexts.add(context_id)
                 await self._send(websocket, context_id, contextCreated={})
             elif "send_text" in message:
@@ -77,10 +84,22 @@ class _FakeInworld:
             elif "close_context" in message:
                 contexts.discard(context_id)
                 await self._send(websocket, context_id, contextClosed={})
+                if index == 0 and self.drain_on == "idle":
+                    await self._send_drain(websocket)
                 closed += 1
                 if index == 0 and closed == self.drop_after_turns:
                     websocket.transport.abort()
                     return
+
+    async def _send_drain(self, websocket):
+        for deadline in ("2030-01-02T03:04:05Z", "2030-01-02T03:03:05Z"):
+            detail = {
+                "errorType": "SERVER_DRAINING",
+                "reconnectType": "UNDEFINED",
+                "reconnectTime": None,
+                "serverDraining": {"closeTime": deadline},
+            }
+            await self._send(websocket, "", status={"code": 0, "details": [detail]})
 
     @staticmethod
     async def _send(websocket, context_id: str | None, **result):
@@ -194,3 +213,26 @@ async def test_a_turn_starting_while_reconnecting_does_not_open_a_second_connect
     assert server.handshakes == 2
     assert _turns_with_audio(down) == 1
     assert any(isinstance(f, ErrorFrame) and "reconnecting" in f.error for f in up)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain_on", ["send_text", "idle"])
+async def test_drain_preserves_audio_and_reconnects_before_next_turn(drain_on):
+    server = _FakeInworld(drain_on=drain_on, handshake_delay=0.65)
+    _, down, up = await _run(server, TURNS, configure=_fast_failures)
+
+    assert server.handshakes == 2
+    assert server.texts_sent(0) == TURNS[:1]
+    assert server.texts_sent(1) == TURNS[1:]
+    assert _turns_with_audio(down) == 3
+    assert not any(isinstance(f, ErrorFrame) for f in up)
+
+
+@pytest.mark.asyncio
+async def test_drain_releases_next_turn_after_context_error():
+    server = _FakeInworld(drain_on="create")
+    _, down, up = await _run(server, TURNS[:2], configure=_fast_failures)
+
+    assert any(isinstance(f, ErrorFrame) and "Invalid context" in f.error for f in up)
+    assert server.texts_sent(1) == TURNS[1:2]
+    assert _turns_with_audio(down) == 1
