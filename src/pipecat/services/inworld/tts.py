@@ -54,6 +54,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TextAggregationMode, TTSService, WebsocketTTSService
+from pipecat.services.websocket_service import WebsocketService
 from pipecat.transcriptions.language import Language, resolve_language
 from pipecat.utils.deprecation import deprecated
 from pipecat.utils.text.phonemes import normalize_ipa
@@ -646,6 +647,13 @@ class InworldHttpTTSService(TTSService):
             )
 
 
+@dataclass
+class _ServerContext:
+    # A close can be sent before the acknowledgement of create arrives.
+    created: bool = False
+    closing: bool = False
+
+
 class InworldTTSService(WebsocketTTSService):
     """Inworld AI WebSocket-based TTS service.
 
@@ -836,7 +844,7 @@ class InworldTTSService(WebsocketTTSService):
 
         self._receive_task = None
         # Audio can still be playing after the server has closed its context.
-        self._open_contexts: set[str] = set()
+        self._open_contexts: dict[str, _ServerContext] = {}
         self._accepting_contexts = asyncio.Event()
         self._accepting_contexts.set()
 
@@ -989,6 +997,8 @@ class InworldTTSService(WebsocketTTSService):
                     await self._send_cancel_context(context_id)
                 else:
                     await self._send_close_context(context_id)
+                if context := self._open_contexts.get(context_id):
+                    context.closing = True
             except Exception as e:
                 await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
@@ -1100,7 +1110,6 @@ class InworldTTSService(WebsocketTTSService):
                 ("X-Request-Id", request_id),
             ]
             self._websocket = await self._websocket_connect(self._url, additional_headers=headers)
-            self._accepting_contexts.set()
             await self._call_event_handler("on_connected")
         except Exception as e:
             await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
@@ -1140,6 +1149,17 @@ class InworldTTSService(WebsocketTTSService):
             # Release queued turns if reconnection fails or the service stops.
             self._accepting_contexts.set()
 
+    async def _reconnect_websocket(self, attempt_number: int) -> bool:
+        if not self._accepting_contexts.is_set() and not self._open_contexts:
+            # All server contexts finished. Keep the waiting turn's ID across
+            # the handshake and any retries instead of resetting it on each try.
+            connected = await WebsocketService._reconnect_websocket(self, attempt_number)
+        else:
+            connected = await super()._reconnect_websocket(attempt_number)
+        if connected:
+            self._accepting_contexts.set()
+        return connected
+
     async def _receive_messages(self):
         """Keep the receive loop in charge of replacing a draining connection."""
         while await self._receive_until_drained():
@@ -1170,8 +1190,11 @@ class InworldTTSService(WebsocketTTSService):
             if status.get("code", 0) != 0:
                 error_msg = status.get("message", "Unknown error")
                 error_code = status.get("code")
-                # A rejected context may never receive contextClosed.
-                self._open_contexts.discard(ctx_id)
+                # A rejected create has no contextClosed. Once created, the
+                # context can still deliver audio after a rejected send_text.
+                context = self._open_contexts.get(ctx_id)
+                if context and (not context.created or error_code == 5):
+                    self._open_contexts.pop(ctx_id)
 
                 # Handle benign context errors:
                 # - "Context not found" (code 5): keepalive sent after context expired
@@ -1205,6 +1228,8 @@ class InworldTTSService(WebsocketTTSService):
 
             # Handle context created confirmation
             if "contextCreated" in result:
+                if context := self._open_contexts.get(ctx_id):
+                    context.created = True
                 logger.trace(f"{self}: Context created on server: {ctx_id}")
 
             # Process audio chunk
@@ -1245,7 +1270,7 @@ class InworldTTSService(WebsocketTTSService):
                 await self.stop_ttfb_metrics()
                 await self.append_to_audio_context(ctx_id, TTSStoppedFrame(context_id=ctx_id))
                 await self.remove_audio_context(ctx_id)
-                self._open_contexts.discard(ctx_id)
+                self._open_contexts.pop(ctx_id, None)
                 if not self._accepting_contexts.is_set() and not self._open_contexts:
                     return True
         return False
@@ -1370,7 +1395,11 @@ class InworldTTSService(WebsocketTTSService):
         logger.debug(f"{self}: Generating WebSocket TTS [{text}, for context: {context_id}]")
 
         try:
-            if context_id not in self._open_contexts:
+            # A nested TTSSpeakFrame runs before the outer reply can send its
+            # close. Wait only when every outstanding close is already in flight.
+            if context_id not in self._open_contexts and all(
+                context.closing for context in self._open_contexts.values()
+            ):
                 await self._accepting_contexts.wait()
                 if self._disconnecting:
                     return
@@ -1391,7 +1420,7 @@ class InworldTTSService(WebsocketTTSService):
 
             try:
                 if not self.audio_context_available(context_id):
-                    self._open_contexts.add(context_id)
+                    self._open_contexts.setdefault(context_id, _ServerContext())
                     self._reset_generation_timing()
                     await self.create_audio_context(context_id)
                     await self.start_ttfb_metrics()
