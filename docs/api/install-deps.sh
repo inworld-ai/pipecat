@@ -9,7 +9,7 @@
 
 set -e
 
-uv sync --group docs --all-extras \
+uv sync --python 3.13 --group docs --all-extras \
     --no-extra gstreamer \
     --no-extra local-smart-turn \
     --no-extra mlx-whisper \
