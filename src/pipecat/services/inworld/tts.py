@@ -992,13 +992,14 @@ class InworldTTSService(WebsocketTTSService):
             return
         if self._websocket:
             logger.info(f"{self}: {'Cancelling' if cancel else 'Closing'} context {context_id}")
+            # The server can retire the ID while the close write is still pending.
+            if context := self._open_contexts.get(context_id):
+                context.closing = True
             try:
                 if cancel:
                     await self._send_cancel_context(context_id)
                 else:
                     await self._send_close_context(context_id)
-                if context := self._open_contexts.get(context_id):
-                    context.closing = True
             except Exception as e:
                 await self.push_error(error_msg=f"Unknown error occurred: {e}", exception=e)
 
@@ -1276,9 +1277,10 @@ class InworldTTSService(WebsocketTTSService):
         return False
 
     async def _send_keepalive(self):
-        """Send empty text, on the active context if there is one."""
+        """Target only a context still accepting text, even if its audio plays longer."""
         context_id = self.get_active_audio_context_id()
-        if context_id:
+        context = self._open_contexts.get(context_id) if context_id else None
+        if context and context.created and not context.closing:
             keepalive_message = {
                 "send_text": {"text": ""},
                 "contextId": context_id,

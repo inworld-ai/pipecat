@@ -51,6 +51,8 @@ class _FakeInworld:
     cancel_received: asyncio.Event = field(default_factory=asyncio.Event)
     release_cancel: asyncio.Event | None = None
     reject_first_reconnect: bool = False
+    tail_after_keepalive: bool = False
+    missing_on_close: bool = False
     handshakes: int = 0
     messages_per_connection: list[list[dict]] = field(default_factory=list)
 
@@ -74,6 +76,7 @@ class _FakeInworld:
     async def _serve(self, websocket, index: int, messages: list[dict], contexts: set[str]):
         closed = 0
         drain_on_text = index == 0 and self.drain_on == "send_text"
+        pending_close = None
         async for raw in websocket:
             message = json.loads(raw)
             messages.append(message)
@@ -99,6 +102,11 @@ class _FakeInworld:
                 elif message["send_text"]["text"]:
                     audio = base64.b64encode(b"\x00\x00" * 480).decode()
                     await self._send(websocket, context_id, audioChunk={"audioContent": audio})
+                if pending_close:
+                    tail = base64.b64encode(b"\x00\x00" * 480).decode()
+                    await self._send(websocket, pending_close, audioChunk={"audioContent": tail})
+                    await self._send(websocket, pending_close, contextClosed={})
+                    pending_close = None
             elif "flush_context" in message:
                 await self._send(websocket, context_id, flushCompleted={})
             elif "close_context" in message or "cancel_context" in message:
@@ -106,6 +114,13 @@ class _FakeInworld:
                     self.cancel_received.set()
                     await asyncio.wait_for(self.release_cancel.wait(), 5)
                 contexts.discard(context_id)
+                if index == 0 and self.missing_on_close:
+                    await self._send_status(websocket, context_id, 5, "Context not found")
+                    continue
+                if index == 0 and self.tail_after_keepalive:
+                    # The server stops accepting text before its last audio is ready.
+                    pending_close = context_id
+                    continue
                 await self._send(websocket, context_id, contextClosed={})
                 if index == 0 and self.drain_on == "idle":
                     await self._send_drain(websocket)
@@ -295,6 +310,8 @@ async def _run_during_drain(server: _FakeInworld, frames, *, interrupt=False):
         try:
             await worker.queue_frames([LLMFullResponseStartFrame(), LLMTextFrame("Checking.")])
             await asyncio.wait_for(first_audio.wait(), 5)
+            if server.tail_after_keepalive:
+                await service._send_keepalive()
             if interrupt:
                 # Hold contextClosed until the next turn starts synthesis.
                 release_cancel = asyncio.Event()
@@ -385,4 +402,42 @@ async def test_rejected_text_during_drain_keeps_the_context_open():
 
     assert any("Text too long" in error for error in errors)
     assert audio.count(server.messages_per_connection[0][0]["contextId"]) == 2
+    assert server.texts_sent(1) == ["Next turn."]
+
+
+@pytest.mark.asyncio
+async def test_keepalive_during_drain_preserves_final_audio(monkeypatch):
+    server = _FakeInworld(drain_on="send_text", tail_after_keepalive=True)
+    send_close = InworldTTSService._send_close_context
+
+    async def close_with_keepalive(service, context_id):
+        await send_close(service, context_id)
+        # A keepalive can run while the close write is still awaiting flow control.
+        if server.handshakes == 1:
+            await service._send_keepalive()
+
+    monkeypatch.setattr(InworldTTSService, "_send_close_context", close_with_keepalive)
+    audio, errors = await _run_during_drain(
+        server, [LLMFullResponseEndFrame(), TTSSpeakFrame("Next turn.")]
+    )
+
+    assert not errors
+    first = server.messages_per_connection[0]
+    assert audio.count(first[0]["contextId"]) == 2
+    keepalives = [m for m in first if m.get("send_text") == {"text": ""}]
+    assert keepalives == [
+        {"send_text": {"text": ""}, "contextId": first[0]["contextId"]},
+        {"send_text": {"text": ""}},
+    ]
+    assert server.texts_sent(1) == ["Next turn."]
+
+
+@pytest.mark.asyncio
+async def test_missing_context_on_close_releases_draining_socket():
+    server = _FakeInworld(drain_on="send_text", missing_on_close=True)
+    _, errors = await _run_during_drain(
+        server, [LLMFullResponseEndFrame(), TTSSpeakFrame("Next turn.")]
+    )
+
+    assert not errors
     assert server.texts_sent(1) == ["Next turn."]
