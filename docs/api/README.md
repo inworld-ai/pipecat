@@ -16,7 +16,7 @@ cd docs/api && uv run ./build-docs.sh --strict
 
 The build script will:
 
-1. Install documentation dependencies via `uv sync --group docs`
+1. Install documentation dependencies on Python 3.13 via the shared installer
 2. Clean previous build output
 3. Run `sphinx-build` to generate HTML documentation
 4. Open the result in your browser (macOS)
